@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Soft Body Ball</title>
+    <style>
+        *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+        body { overflow: hidden; background: #080818; }
+        canvas { display: block; cursor: default; }
+        canvas.hovering { cursor: grab; }
+        canvas.grabbing { cursor: grabbing; }
+        #hint {
+            position: fixed;
+            bottom: 24px;
+            width: 100%;
+            text-align: center;
+            color: rgba(160, 180, 255, 0.45);
+            font: 13px/1 'Segoe UI', system-ui, sans-serif;
+            pointer-events: none;
+            letter-spacing: .06em;
+        }
+        #loading {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: rgba(160, 180, 255, 0.6);
+            font: 15px/1 'Segoe UI', system-ui, sans-serif;
+            letter-spacing: .1em;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+<div id="loading">Chargement…</div>
+<p id="hint">Survol → déformation molle &nbsp;·&nbsp; Clic maintenu sur la balle → tirer &nbsp;·&nbsp; Clic ailleurs → tourner</p>
+
+<script type="importmap">
+{
+    "imports": {
+        "three":         "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+}
+</script>
+
+<script type="module">
+import * as THREE                from 'three';
+import { OBJLoader }             from 'three/addons/loaders/OBJLoader.js';
+import { OrbitControls }         from 'three/addons/controls/OrbitControls.js';
+import { mergeVertices }         from 'three/addons/utils/BufferGeometryUtils.js';
+
+/* ─── Renderer ───────────────────────────────────────────────────────────── */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled       = true;
+renderer.shadowMap.type          = THREE.PCFSoftShadowMap;
+renderer.toneMapping             = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure     = 1.25;
+document.body.appendChild(renderer.domElement);
+
+/* ─── Scene / Camera ─────────────────────────────────────────────────────── */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x080818);
+scene.fog        = new THREE.FogExp2(0x080818, 0.035);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(0, 0.5, 5);
+
+/* ─── Orbit Controls ─────────────────────────────────────────────────────── */
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.07;
+controls.minDistance   = 2;
+controls.maxDistance   = 14;
+
+/* ─── Lights ─────────────────────────────────────────────────────────────── */
+scene.add(new THREE.AmbientLight(0x223366, 5));
+
+const keyLight = new THREE.DirectionalLight(0xfff4e0, 9);
+keyLight.position.set(4, 9, 6);
+keyLight.castShadow              = true;
+keyLight.shadow.mapSize.setScalar(2048);
+keyLight.shadow.camera.near      = 0.5;
+keyLight.shadow.camera.far       = 50;
+scene.add(keyLight);
+
+const fillLight = new THREE.DirectionalLight(0x6688ff, 2.5);
+fillLight.position.set(-5, 2, -4);
+scene.add(fillLight);
+
+/* ─── Floor + Grid ───────────────────────────────────────────────────────── */
+const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(60, 60),
+    new THREE.MeshStandardMaterial({ color: 0x0c0c22, roughness: 0.95 })
+);
+floor.rotation.x   = -Math.PI / 2;
+floor.position.y   = -1.4;
+floor.receiveShadow = true;
+scene.add(floor);
+
+const grid = new THREE.GridHelper(60, 60, 0x0e1a36, 0x090920);
+grid.position.y = -1.39;
+scene.add(grid);
+
+/* ─── Soft-body parameters ───────────────────────────────────────────────── */
+const STIFFNESS   = 500;   // spring stiffness  (higher = stiffer)
+const DAMPING     = 11;    // velocity damping  (higher = less jiggly)
+const PUSH_RADIUS = 0.48;  // cursor influence radius in local space
+const PUSH_FORCE  = 35;    // inward push force per second²
+
+const PULL_RADIUS    = 0.65;   // influence radius for pull grab
+const PULL_STIFFNESS = 350;    // spring force toward cursor while pulling
+
+let isGrabbed         = false;
+const grabAnchorLocal = new THREE.Vector3();   // grab anchor in local space
+const dragPlane       = new THREE.Plane();      // drag plane in world space
+const pullTarget      = new THREE.Vector3();    // current pull target in local space
+
+let sbMesh  = null;        // the deformable THREE.Mesh
+let origPos = null;        // Float32Array – rest vertex positions
+let vel     = null;        // Float32Array – per-vertex velocities
+
+/* ─── Build soft-body from a mesh ────────────────────────────────────────── */
+function setupSoftBody(mesh) {
+    // Merge shared vertices → compact indexed geometry for clean deformation
+    let geo = mesh.geometry.clone();
+    geo.deleteAttribute('normal');   // will recompute
+    geo.deleteAttribute('uv');       // not needed for this material
+    geo = mergeVertices(geo, 1e-4);
+    geo.computeVertexNormals();
+
+    mesh.geometry  = geo;
+    mesh.material  = new THREE.MeshStandardMaterial({
+        color:     0xff4422,
+        roughness: 0.62,
+        metalness: 0.04,
+    });
+    mesh.castShadow    = true;
+    mesh.receiveShadow = false;
+
+    origPos = new Float32Array(geo.attributes.position.array);
+    vel     = new Float32Array(origPos.length);
+    sbMesh  = mesh;
+}
+
+/* ─── Load OBJ (fallback to procedural sphere) ───────────────────────────── */
+new OBJLoader().load(
+    './Ball/Ball%20OBJ.obj',
+    (obj) => {
+        document.getElementById('loading').style.display = 'none';
+
+        // Fit object to ~radius 1 sphere centred at origin
+        const box    = new THREE.Box3().setFromObject(obj);
+        const center = box.getCenter(new THREE.Vector3());
+        const size   = box.getSize(new THREE.Vector3());
+        const s      = 2 / Math.max(size.x, size.y, size.z);
+        obj.scale.setScalar(s);
+        obj.position.copy(center.negate().multiplyScalar(s));
+        scene.add(obj);
+
+        obj.traverse((child) => {
+            if (child.isMesh && !sbMesh) setupSoftBody(child);
+        });
+    },
+    undefined,
+    () => {
+        console.warn('OBJ introuvable – sphère procédurale utilisée à la place.');
+        document.getElementById('loading').style.display = 'none';
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64));
+        scene.add(mesh);
+        setupSoftBody(mesh);
+    }
+);
+
+/* ─── Mouse tracking ─────────────────────────────────────────────────────── */
+const mouse     = new THREE.Vector2(-10, -10);
+const raycaster = new THREE.Raycaster();
+
+window.addEventListener('mousemove', (e) => {
+    mouse.x =  (e.clientX / window.innerWidth)  * 2 - 1;
+    mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+});
+
+renderer.domElement.addEventListener('mousedown', (e) => {
+    if (!sbMesh || e.button !== 0) return;
+    raycaster.setFromCamera(mouse, camera);
+    const hits = raycaster.intersectObject(sbMesh);
+    if (hits.length > 0) {
+        isGrabbed        = true;
+        controls.enabled = false;
+        renderer.domElement.classList.remove('hovering');
+        renderer.domElement.classList.add('grabbing');
+        _inv.copy(sbMesh.matrixWorld).invert();
+        grabAnchorLocal.copy(hits[0].point).applyMatrix4(_inv);
+        const planeNormal = new THREE.Vector3()
+            .subVectors(camera.position, hits[0].point).normalize();
+        dragPlane.setFromNormalAndCoplanarPoint(planeNormal, hits[0].point);
+    }
+});
+
+window.addEventListener('mouseup', (e) => {
+    if (e.button !== 0) return;
+    isGrabbed        = false;
+    controls.enabled = true;
+    renderer.domElement.classList.remove('grabbing');
+});
+
+/* ─── Animation loop ─────────────────────────────────────────────────────── */
+const clock      = new THREE.Clock();
+const _inv       = new THREE.Matrix4();    // reuse to avoid GC
+const _localHit  = new THREE.Vector3();
+const _worldTarget = new THREE.Vector3();  // for pull plane projection
+
+(function animate() {
+    requestAnimationFrame(animate);
+    const dt = Math.min(clock.getDelta(), 0.05);   // cap delta at 50 ms
+
+    if (sbMesh) {
+        sbMesh.updateMatrixWorld();
+
+        // ── Hover push (only when not grabbing) ──────────────────────────
+        raycaster.setFromCamera(mouse, camera);
+
+        let pushing = false;
+        if (!isGrabbed) {
+            const hits = raycaster.intersectObject(sbMesh);
+            if (hits.length > 0) {
+                _inv.copy(sbMesh.matrixWorld).invert();
+                _localHit.copy(hits[0].point).applyMatrix4(_inv);
+                pushing = true;
+                renderer.domElement.classList.add('hovering');
+            } else {
+                renderer.domElement.classList.remove('hovering');
+            }
+        }
+
+        // ── Pull grab: project cursor onto drag plane ─────────────────────
+        if (isGrabbed) {
+            if (raycaster.ray.intersectPlane(dragPlane, _worldTarget)) {
+                _inv.copy(sbMesh.matrixWorld).invert();
+                pullTarget.copy(_worldTarget).applyMatrix4(_inv);
+            }
+        }
+
+        const pos = sbMesh.geometry.attributes.position.array;
+        const n   = pos.length;
+
+        for (let i = 0; i < n; i += 3) {
+            // Spring force: pull each vertex back toward its rest position
+            vel[i]   += ((origPos[i]   - pos[i])   * STIFFNESS - vel[i]   * DAMPING) * dt;
+            vel[i+1] += ((origPos[i+1] - pos[i+1]) * STIFFNESS - vel[i+1] * DAMPING) * dt;
+            vel[i+2] += ((origPos[i+2] - pos[i+2]) * STIFFNESS - vel[i+2] * DAMPING) * dt;
+
+            // Hover push: dent the surface inward under the cursor
+            if (pushing) {
+                const dx   = pos[i]   - _localHit.x;
+                const dy   = pos[i+1] - _localHit.y;
+                const dz   = pos[i+2] - _localHit.z;
+                const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+                if (dist < PUSH_RADIUS) {
+                    const falloff = (1 - dist / PUSH_RADIUS) ** 2;
+                    const hLen = Math.sqrt(
+                        _localHit.x * _localHit.x +
+                        _localHit.y * _localHit.y +
+                        _localHit.z * _localHit.z
+                    ) + 1e-9;
+                    vel[i]   -= (_localHit.x / hLen) * PUSH_FORCE * falloff * dt;
+                    vel[i+1] -= (_localHit.y / hLen) * PUSH_FORCE * falloff * dt;
+                    vel[i+2] -= (_localHit.z / hLen) * PUSH_FORCE * falloff * dt;
+                }
+            }
+
+            // Pull grab: attract nearby vertices toward the drag cursor
+            if (isGrabbed) {
+                const ax = origPos[i]   - grabAnchorLocal.x;
+                const ay = origPos[i+1] - grabAnchorLocal.y;
+                const az = origPos[i+2] - grabAnchorLocal.z;
+                const distToAnchor = Math.sqrt(ax*ax + ay*ay + az*az);
+
+                if (distToAnchor < PULL_RADIUS) {
+                    const falloff = (1 - distToAnchor / PULL_RADIUS) ** 2;
+                    vel[i]   += (pullTarget.x - pos[i])   * PULL_STIFFNESS * falloff * dt;
+                    vel[i+1] += (pullTarget.y - pos[i+1]) * PULL_STIFFNESS * falloff * dt;
+                    vel[i+2] += (pullTarget.z - pos[i+2]) * PULL_STIFFNESS * falloff * dt;
+                }
+            }
+
+            // Integrate velocity → position
+            pos[i]   += vel[i]   * dt;
+            pos[i+1] += vel[i+1] * dt;
+            pos[i+2] += vel[i+2] * dt;
+        }
+
+        sbMesh.geometry.attributes.position.needsUpdate = true;
+        sbMesh.geometry.computeVertexNormals();
+        sbMesh.geometry.computeBoundingSphere();   // keep raycasting accurate
+    }
+
+    controls.update();
+    renderer.render(scene, camera);
+}());
+
+/* ─── Resize ─────────────────────────────────────────────────────────────── */
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
